@@ -17,26 +17,31 @@ impl HealthChecker {
     pub fn new() -> Self {
         Self {
             client: Client::new(),
-            max_retries: 560,
+            max_retries: 1800, // 1 hour (1800 * 2s)
             retry_delay: Duration::from_secs(2),
-            backend_max_retries: 900,  // CHANGED: Increased from 600 to 900 (30 minutes)
+            backend_max_retries: 1800, 
         }
     }
 
-    pub async fn wait_for_zebra(&self, pb: &ProgressBar) -> Result<()> {
-        for i in 0..self.max_retries {
-            pb.tick();
-            
-            match self.check_zebra().await {
-                Ok(_) => return Ok(()),
-                Err(_) if i < self.max_retries - 1 => {
-                    sleep(self.retry_delay).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    pub async fn check_zebra_miner_ready(&self) -> Result<()> {
+        self.check_zebra(8232).await
+    }
 
-        Err(ZecKitError::ServiceNotReady("Zebra".into()))
+    pub async fn check_zebra_sync_ready(&self) -> Result<()> {
+        self.check_zebra(18232).await
+    }
+
+    pub async fn check_zebra_sync_parity(&self) -> Result<()> {
+        let miner_height = self.get_zebra_height(8232).await?;
+        let sync_height = self.get_zebra_height(18232).await?;
+
+        if sync_height < miner_height {
+            return Err(ZecKitError::HealthCheck(format!(
+                "Sync Node lagging: Miner={} Sync={}", 
+                miner_height, sync_height
+            )));
+        }
+        Ok(())
     }
 
     pub async fn wait_for_faucet(&self, pb: &ProgressBar) -> Result<()> {
@@ -59,36 +64,99 @@ impl HealthChecker {
         for i in 0..self.backend_max_retries {
             pb.tick();
             
-            match self.check_backend(backend).await {
-                Ok(_) => return Ok(()),
-                Err(_) if i < self.backend_max_retries - 1 => {
-                    sleep(self.retry_delay).await;
+            // First check TCP connectivity
+            if self.check_backend_port(9067).is_ok() {
+                // Then check sync parity via faucet (if lwd)
+                if backend == "lwd" {
+                    match self.check_backend_sync_parity().await {
+                        Ok(_) => return Ok(()),
+                        Err(e) => {
+                            pb.set_message(format!("Waiting for {} sync: {}", backend, e));
+                        }
+                    }
+                } else {
+                    return Ok(());
                 }
-                Err(e) => return Err(e),
+            }
+
+            if i < self.backend_max_retries - 1 {
+                sleep(self.retry_delay).await;
             }
         }
 
-        Err(ZecKitError::ServiceNotReady(format!("{} not ready", backend)))
+        Err(ZecKitError::ServiceNotReady(format!("{} not ready or synchronized", backend)))
     }
 
-    async fn check_zebra(&self) -> Result<()> {
+    async fn check_backend_sync_parity(&self) -> Result<()> {
+        // 1. Get Zebra Miner height
+        let zebra_height = self.get_zebra_height(8232).await?;
+        
+        // 2. Get Faucet/LWD synced height
+        let faucet_height = self.get_faucet_height().await?;
+        
+        if faucet_height < zebra_height.saturating_sub(1) {
+            return Err(ZecKitError::HealthCheck(format!(
+                "Backend lagging: Miner={} LWD={}", 
+                zebra_height, faucet_height
+            )));
+        }
+        
+        Ok(())
+    }
+
+    async fn get_zebra_height(&self, port: u16) -> Result<u64> {
+        let url = format!("http://127.0.0.1:{}", port);
         let resp = self
             .client
-            .post("http://127.0.0.1:8232")
+            .post(&url)
             .json(&serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": "health",
                 "method": "getblockcount",
                 "params": []
             }))
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(2))
             .send()
-            .await?;
+            .await
+            .map_err(|e| ZecKitError::HealthCheck(format!("RPC call to {} failed: {}", url, e)))?;
 
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(ZecKitError::HealthCheck("Zebra not ready".into()))
+        let json: Value = resp.json().await
+            .map_err(|e| ZecKitError::HealthCheck(format!("Failed to parse Zebra response: {}", e)))?;
+        
+        json["result"].as_u64()
+            .ok_or_else(|| ZecKitError::HealthCheck("Invalid height in Zebra response".into()))
+    }
+
+    async fn get_faucet_height(&self) -> Result<u64> {
+        let resp = self
+            .client
+            .get("http://127.0.0.1:8080/health")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|_| ZecKitError::HealthCheck("Faucet not responding".into()))?;
+
+        let json: Value = resp.json().await
+            .map_err(|_| ZecKitError::HealthCheck("Failed to parse Faucet health JSON".into()))?;
+        
+        json["synced_height"].as_u64()
+            .ok_or_else(|| ZecKitError::HealthCheck("synced_height missing in Faucet response".into()))
+    }
+
+    fn check_backend_port(&self, port: u16) -> Result<()> {
+        match TcpStream::connect_timeout(
+            &format!("127.0.0.1:{}", port).parse().unwrap(),
+            StdDuration::from_secs(1)
+        ) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(ZecKitError::HealthCheck(format!("Port {} not open", port)))
+        }
+    }
+
+    async fn check_zebra(&self, port: u16) -> Result<()> {
+        match self.get_zebra_height(port).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e)
         }
     }
 
@@ -111,30 +179,5 @@ impl HealthChecker {
         }
 
         Ok(())
-    }
-    
-    async fn check_backend(&self, backend: &str) -> Result<()> {
-        // Zaino and Lightwalletd are gRPC services on port 9067
-        // They don't respond to HTTP, so we do a TCP connection check
-        
-        let backend_name = if backend == "lwd" { "lightwalletd" } else { "zaino" };
-        
-        // Try to connect to localhost:9067 with 2 second timeout
-        match TcpStream::connect_timeout(
-            &"127.0.0.1:9067".parse().unwrap(),
-            StdDuration::from_secs(2)
-        ) {
-            Ok(_) => {
-                // For Zaino, give it extra time after port opens to initialize
-                if backend == "zaino" {
-                    sleep(Duration::from_secs(10)).await;
-                }
-                Ok(())
-            }
-            Err(_) => {
-                // Port not accepting connections yet
-                Err(ZecKitError::HealthCheck(format!("{} not ready", backend_name)))
-            }
-        }
     }
 }

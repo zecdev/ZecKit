@@ -8,7 +8,7 @@ use zingolib::{
     wallet::{LightWallet, WalletBase},
 };
 use axum::http::Uri;
-use zcash_primitives::consensus::BlockHeight;
+use zcash_protocol::consensus::BlockHeight;
 use zebra_chain::parameters::testnet::ConfiguredActivationHeights;
 use zcash_primitives::memo::MemoBytes;
 use zcash_client_backend::zip321::{TransactionRequest, Payment};
@@ -79,12 +79,13 @@ impl WalletManager {
             heartwood: Some(1),
             canopy: Some(1),
             nu5: Some(1),
-            nu6: None,      // ← Changed to None
-            nu6_1: None,    // ← Changed to None
-            nu7: None,      // ← Changed to None
+            nu6: Some(1),
+            nu6_1: Some(1),
+            nu7: None,
         };
         let chain_type = ChainType::Regtest(activation_heights);
         
+        // In zingolib v3.0.0, ZingoConfig::build uses ChainType
         let config = ZingoConfig::build(chain_type)
             .set_lightwalletd_uri(uri)
             .set_wallet_dir(data_dir.clone())
@@ -107,14 +108,15 @@ impl WalletManager {
             let mnemonic = bip0039::Mnemonic::from_phrase(seed_phrase)
                 .map_err(|e| FaucetError::Wallet(format!("Invalid mnemonic phrase: {}", e)))?;
             
-            // Create wallet from mnemonic
+            // Create wallet from mnemonic - use current chain height as birthday
+            // to avoid scanning the entire chain history
             let wallet = LightWallet::new(
                 chain_type,
                 WalletBase::Mnemonic {
                     mnemonic,
                     no_of_accounts: std::num::NonZeroU32::new(1).unwrap(),
                 },
-                BlockHeight::from_u32(0),
+                BlockHeight::from_u32(1), // Scan from regtest genesis
                 config.wallet_settings.clone(),
             ).map_err(|e| {
                 FaucetError::Wallet(format!("Failed to create wallet: {}", e))
@@ -169,6 +171,18 @@ impl WalletManager {
         })
     }
 
+    pub async fn get_height(&self) -> Result<u32, FaucetError> {
+        let info_str = self.client.do_info().await;
+        let info_json: serde_json::Value = serde_json::from_str(&info_str)
+            .map_err(|e| FaucetError::Wallet(format!("Failed to parse info JSON: {}", e)))?;
+        
+        let height = info_json["latest_block_height"]
+            .as_u64()
+            .ok_or_else(|| FaucetError::Wallet("latest_block_height missing from info".to_string()))?;
+            
+        Ok(height as u32)
+    }
+
     pub async fn shield_to_orchard(&mut self) -> Result<String, FaucetError> {
         info!("Shielding transparent funds to Orchard...");
         
@@ -181,21 +195,99 @@ impl WalletManager {
         info!("Shielding {} ZEC from transparent to orchard", balance.transparent_zec());
         
         // Step 1: Propose the shield transaction
-        let _proposal = self.client
-            .propose_shield(zip32::AccountId::ZERO)
-            .await
-            .map_err(|e| FaucetError::Wallet(format!("Shield proposal failed: {}", e)))?;
-        
+        let proposal_result = self.client.propose_shield(zip32::AccountId::ZERO).await;
+
+        let _proposal = match proposal_result {
+            Ok(p) => p,
+            Err(e) if e.to_string().contains("additional change output") => {
+                 return self.perform_fallback_shield_transfer(balance.transparent).await;
+            },
+            Err(e) => return Err(FaucetError::Wallet(format!("Shield proposal failed: {}", e)))
+        };
+
         // Step 2: Send the stored proposal
+        let send_result = self.client.send_stored_proposal(true).await;
+
+        match send_result {
+            Ok(txids) => {
+                let txid = txids.first().to_string();
+                info!(" ✓ Shield transaction broadcast successfully: {}", txid);
+                Ok(txid)
+            },
+            Err(e) if e.to_string().contains("additional change output") => {
+                 info!(" ⚠ Shield proposal failed with 'additional change output' - likely too many UTXOs or fee issues. Falling back to simple transfer...");
+                 self.perform_fallback_shield_transfer(balance.transparent).await
+            },
+            Err(e) => {
+                tracing::error!(" ❌ Shielding failed during send: {}", e);
+                Err(FaucetError::Wallet(format!("Shield send failed: {}", e)))
+            }
+        }
+    }
+
+    async fn perform_fallback_shield_transfer(&mut self, utxo_total: Zatoshis) -> Result<String, FaucetError> {
+        info!("Fallback: Shielding failed (change output error). Attempting manual transfer...");
+        
+        // Fee for large consolidation (0.01 ZEC is safe for ~500 inputs)
+        let fee = Zatoshis::from_u64(1_000_000).unwrap(); 
+        
+        if utxo_total <= fee {
+            return Err(FaucetError::Wallet("Insufficient funds for fallback shielding".to_string()));
+        }
+        
+        let mut amount_to_shield_zat = (utxo_total - fee).unwrap();
+        
+        // LIMIT: Only shield 100.0 ZEC at a time to prevent transaction size bloat
+        // 100.0 ZEC is ~32 UTXOs of 3.125 ZEC each.
+        let max_batch_zat = Zatoshis::from_u64(100_000_000 * 100).unwrap();
+        if amount_to_shield_zat > max_batch_zat {
+            info!("  ⚠ Large balance detected ({} ZEC). Shielding in batch of 100.0 ZEC...", utxo_total.into_u64() as f64 / 100_000_000.0);
+            amount_to_shield_zat = max_batch_zat;
+        }
+
+        let recipient = self.get_unified_address().await?;
+        let amount_zec = amount_to_shield_zat.into_u64() as f64 / 100_000_000.0;
+        
+        self.send_from_transparent(&recipient, amount_zec, Some("ZecKit Batch Shield".to_string())).await
+    }
+
+    /// Helper to send funds specifically from transparent pool
+    pub async fn send_from_transparent(
+        &mut self,
+        to_address: &str,
+        amount_zec: f64,
+        memo: Option<String>,
+    ) -> Result<String, FaucetError> {
+        info!("Sending {} ZEC (from transparent) to {}", amount_zec, &to_address[..to_address.len().min(16)]);
+
+        let amount_zatoshis = (amount_zec * 100_000_000.0) as u64;
+        let recipient_address = to_address.parse()
+            .map_err(|e| FaucetError::Wallet(format!("Invalid address: {}", e)))?;
+        let amount = zcash_protocol::value::Zatoshis::from_u64(amount_zatoshis)
+            .map_err(|_| FaucetError::Wallet("Invalid amount".to_string()))?;
+
+        let memo_bytes = if let Some(memo_text) = &memo {
+            let bytes = memo_text.as_bytes();
+            let mut padded = [0u8; 512];
+            padded[..bytes.len().min(512)].copy_from_slice(&bytes[..bytes.len().min(512)]);
+            Some(MemoBytes::from_bytes(&padded).unwrap())
+        } else {
+            None
+        };
+
+        let payment = Payment::new(recipient_address, amount, memo_bytes, None, None, vec![])
+            .ok_or_else(|| FaucetError::Wallet("Failed to create payment".to_string()))?;
+
+        let request = TransactionRequest::new(vec![payment])
+            .map_err(|e| FaucetError::Wallet(format!("Failed to create request: {}", e)))?;
+
+        // In ZingoLib, quick_send will automatically pick inputs. 
         let txids = self.client
-            .send_stored_proposal(true)
+            .quick_send(request, zip32::AccountId::ZERO, false)
             .await
-            .map_err(|e| FaucetError::Wallet(format!("Shield send failed: {}", e)))?;
-        
-        let txid = txids.first().to_string();
-        
-        info!("Shielded transparent funds in txid: {}", txid);
-        Ok(txid)
+            .map_err(|e| FaucetError::TransactionFailed(format!("Fallback send failed: {}", e)))?;
+
+        Ok(txids.first().to_string())
     }
 
     pub async fn send_transaction(

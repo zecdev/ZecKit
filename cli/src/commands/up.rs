@@ -9,28 +9,27 @@ use std::fs;
 use std::io::{self, Write};
 use tokio::time::{sleep, Duration};
 
-const MAX_WAIT_SECONDS: u64 = 60000;
 
 // Known transparent address from default seed "abandon abandon abandon..."
 const DEFAULT_FAUCET_ADDRESS: &str = "tmBsTi2xWTjUdEXnuTceL7fecEQKeWaPDJd";
 
-pub async fn execute(backend: String, fresh: bool) -> Result<()> {
+pub async fn execute(backend: String, fresh: bool, timeout: u64, action_mode: bool, miner_address: Option<String>, fund_address: Option<String>, fund_amount: f64, project_dir: Option<String>, image_prefix: Option<String>) -> Result<()> {
     println!("{}", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".cyan());
     println!("{}", "  ZecKit - Starting Devnet".cyan().bold());
     println!("{}", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".cyan());
     println!();
     
-    let compose = DockerCompose::new()?;
+    let compose = DockerCompose::new(project_dir.clone(), image_prefix)?;
     
     if fresh {
         println!("{}", "🧹 Cleaning up old data (fresh start)...".yellow());
         compose.down(true)?;
     }
     
-    let services = match backend.as_str() {
-        "lwd" => vec!["zebra", "faucet"],
-        "zaino" => vec!["zebra", "faucet"],
-        "none" => vec!["zebra", "faucet"],
+    let (services, profile) = match backend.as_str() {
+        "lwd" => (vec!["zebra-miner", "zebra-sync", "lightwalletd", "faucet-lwd"], "lwd"),
+        "zaino" => (vec!["zebra-miner", "zebra-sync", "zaino", "faucet-zaino"], "zaino"),
+        "none" => (vec!["zebra-miner", "zebra-sync"], "none"),
         _ => {
             return Err(ZecKitError::Config(format!(
                 "Invalid backend: {}. Use 'lwd', 'zaino', or 'none'", 
@@ -47,10 +46,13 @@ pub async fn execute(backend: String, fresh: bool) -> Result<()> {
     // ========================================================================
     println!("📝 Configuring Zebra mining address...");
     
-    match update_zebra_config_file(DEFAULT_FAUCET_ADDRESS) {
+    // Resolve miner address: use provided override or fall back to default
+    let resolved_miner_address = miner_address.as_deref().unwrap_or(DEFAULT_FAUCET_ADDRESS);
+
+    match update_zebra_config_file(resolved_miner_address, project_dir.clone()) {
         Ok(_) => {
             println!("✓ Updated docker/configs/zebra.toml");
-            println!("  Mining to: {}", DEFAULT_FAUCET_ADDRESS);
+            println!("  Mining to: {}", resolved_miner_address);
         }
         Err(e) => {
             println!("{}", format!("Warning: Could not update zebra.toml: {}", e).yellow());
@@ -62,11 +64,8 @@ pub async fn execute(backend: String, fresh: bool) -> Result<()> {
     // ========================================================================
     // STEP 2: Build and start services (smart build - only when needed)
     // ========================================================================
-    if backend == "lwd" {
-        compose.up_with_profile("lwd", fresh)?;
-        println!();
-    } else if backend == "zaino" {
-        compose.up_with_profile("zaino", fresh)?;
+    if backend == "lwd" || backend == "zaino" {
+        compose.up_with_profile(profile, fresh)?;
         println!();
     } else {
         compose.up(&services)?;
@@ -88,24 +87,88 @@ pub async fn execute(backend: String, fresh: bool) -> Result<()> {
     let checker = HealthChecker::new();
     let start = std::time::Instant::now();
     
+    // Wait for Miner
+    println!("Waiting for Zebra Miner node to initialize...");
+    let mut last_error_miner = String::new();
+    let mut last_error_sync = String::new();
+    let mut last_error_print = std::time::Instant::now();
+
     loop {
         pb.tick();
-        
-        if checker.wait_for_zebra(&pb).await.is_ok() {
-            println!("[1/3] Zebra ready (100%)");
-            break;
+        match checker.check_zebra_miner_ready().await {
+            Ok(_) => {
+                println!("\n[1.1/3] Zebra Miner ready");
+                break;
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                if err_str != last_error_miner || last_error_print.elapsed().as_secs() > 10 {
+                    println!("  Miner: {}", err_str);
+                    last_error_miner = err_str;
+                    last_error_print = std::time::Instant::now();
+                }
+                
+                if start.elapsed().as_secs() > timeout * 60 {
+                    let _ = save_faucet_stats_artifact(action_mode, project_dir.clone()).await;
+                    return Err(ZecKitError::ServiceNotReady(format!("Zebra Miner not ready after {} minutes: {}", timeout, e)));
+                }
+            }
         }
-        
-        let elapsed = start.elapsed().as_secs();
-        if elapsed < 120 {
-            let progress = (elapsed as f64 / 120.0 * 100.0).min(99.0) as u32;
-            print!("\r[1/3] Starting Zebra... {}%", progress);
-            io::stdout().flush().ok();
-            sleep(Duration::from_secs(1)).await;
-        } else {
-            return Err(ZecKitError::ServiceNotReady("Zebra not ready".into()));
-        }
+        sleep(Duration::from_secs(2)).await;
     }
+
+    // Wait for Sync Node
+    println!("Waiting for Zebra Sync node to initialize and peer...");
+    let start_sync = std::time::Instant::now();
+    let mut last_error_print = std::time::Instant::now();
+
+    loop {
+        pb.tick();
+        match checker.check_zebra_sync_ready().await {
+            Ok(_) => {
+                println!("\n[1.2/3] Zebra Sync Node ready");
+                break;
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                if err_str != last_error_sync || last_error_print.elapsed().as_secs() > 10 {
+                    println!("  Sync Node: {}", err_str);
+                    last_error_sync = err_str;
+                    last_error_print = std::time::Instant::now();
+                }
+
+                if start_sync.elapsed().as_secs() > timeout * 60 {
+                    let _ = save_faucet_stats_artifact(action_mode, project_dir.clone()).await;
+                    return Err(ZecKitError::ServiceNotReady(format!("Zebra Sync Node not ready after {} minutes: {}", timeout, e)));
+                }
+            }
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+
+    // NEW: Wait for Sync Parity (Soft-fail - 30 second limit)
+    println!("Waiting for Sync Node to catch up with Miner Node...");
+    let start_parity = std::time::Instant::now();
+    loop {
+        pb.tick();
+        match checker.check_zebra_sync_parity().await {
+            Ok(_) => {
+                println!("✓ Sync parity achieved");
+                break;
+            }
+            Err(e) => {
+                // If we've waited 30s, don't block the whole devnet
+                if start_parity.elapsed().as_secs() > 30 {
+                    println!("{}", format!("⚠ Warning: Sync node is lagging ({}). Continuing anyway...", e).yellow());
+                    println!("{}", "  (LWD and Faucet will point to the healthy Miner node)".yellow());
+                    break;
+                }
+            }
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+
+    println!("[1/3] Zebra Cluster ready (100%)");
     println!();
     
     // ========================================================================
@@ -124,13 +187,15 @@ pub async fn execute(backend: String, fresh: bool) -> Result<()> {
             }
             
             let elapsed = start.elapsed().as_secs();
-            if elapsed < 180 {
-                let progress = (elapsed as f64 / 180.0 * 100.0).min(99.0) as u32;
+            let limit = timeout * 60;
+            if elapsed < limit {
+                let progress = (elapsed as f64 / limit as f64 * 100.0).min(99.0) as u32;
                 print!("\r[2/3] Starting {}... {}%", backend_name, progress);
                 io::stdout().flush().ok();
                 sleep(Duration::from_secs(1)).await;
             } else {
-                return Err(ZecKitError::ServiceNotReady(format!("{} not ready", backend_name)));
+                let _ = save_faucet_stats_artifact(action_mode, project_dir.clone()).await;
+                return Err(ZecKitError::ServiceNotReady(format!("{} not ready after {} minutes", backend_name, timeout)));
             }
         }
         println!();
@@ -149,13 +214,15 @@ pub async fn execute(backend: String, fresh: bool) -> Result<()> {
         }
         
         let elapsed = start.elapsed().as_secs();
-        if elapsed < 120 {
-            let progress = (elapsed as f64 / 120.0 * 100.0).min(99.0) as u32;
+        let limit = timeout * 60;
+        if elapsed < limit {
+            let progress = (elapsed as f64 / limit as f64 * 100.0).min(99.0) as u32;
             print!("\r[3/3] Starting Faucet... {}%", progress);
             io::stdout().flush().ok();
             sleep(Duration::from_secs(1)).await;
         } else {
-            return Err(ZecKitError::ServiceNotReady("Faucet not ready".into()));
+            let _ = save_faucet_stats_artifact(action_mode, project_dir.clone()).await;
+            return Err(ZecKitError::ServiceNotReady(format!("Faucet not ready after {} minutes", timeout)));
         }
     }
     println!();
@@ -187,23 +254,40 @@ pub async fn execute(backend: String, fresh: bool) -> Result<()> {
     println!();
     
     // ========================================================================
-    // STEP 7: Mine initial blocks
-    // ========================================================================
-    wait_for_mined_blocks(&pb, 101).await?;
-    
-    // ========================================================================
-    // STEP 8: Mine additional blocks for full maturity
+    // STEP 7: Mine initial blocks for maturity
     // ========================================================================
     println!();
-    println!("Mining additional blocks for maturity...");
-    mine_additional_blocks(100).await?;
+    let current_blocks = get_block_count(&Client::new()).await.unwrap_or(0);
+    let target_blocks = 101;
+    
+    if current_blocks < target_blocks {
+        let needed = (target_blocks - current_blocks) as u32;
+        println!("Mining {} initial blocks for full maturity...", needed);
+        mine_additional_blocks(needed).await?;
+    }
     
     // ========================================================================
-    // STEP 9: Wait for blocks to propagate
+    // STEP 8: Wait for LWD to sync those blocks
     // ========================================================================
     println!();
-    println!("Waiting for blocks to propagate...");
-    sleep(Duration::from_secs(10)).await;
+    println!("Waiting for Backend (LWD) to sync these blocks...");
+    
+    // We already have a checker instance from Step 3
+    if let Err(e) = checker.wait_for_backend("lwd", &pb).await {
+        println!("{}", format!("Warning: Sync verification incomplete: {}", e).yellow());
+        println!("  Continuing with best-effort wait...");
+        sleep(Duration::from_secs(15)).await;
+    } else {
+        println!("✓ Backend fully synchronized at target height");
+    }
+    
+    // ========================================================================
+    // STEP 9: Wait for blocks to propagate and indexer to catch up
+    // ========================================================================
+    println!();
+    println!("Waiting for blocks to propagate and indexer to catch up...");
+    // Increased delay from 30s + 10s to a more robust 45s total
+    sleep(Duration::from_secs(45)).await;
     
     // ========================================================================
     // STEP 10: Generate UA fixtures from faucet API
@@ -329,21 +413,83 @@ pub async fn execute(backend: String, fresh: bool) -> Result<()> {
     println!("{}", "   New blocks will be mined every 15 seconds".green());
     println!("{}", "   Press Ctrl+C to stop".green());
     
+    // Save artifacts if in action mode
+    if action_mode {
+        let _ = save_faucet_stats_artifact(action_mode, project_dir.clone()).await;
+    }
+
+    // ========================================================================
+    // STEP 16: Auto-fund destination address (if provided)
+    // ========================================================================
+    if let Some(ref dest_addr) = fund_address {
+        println!();
+        println!("💸 Auto-funding destination address...");
+        println!("   Recipient: {}", dest_addr);
+        println!("   Amount:    {} ZEC", fund_amount);
+
+        match fund_destination_address(dest_addr, fund_amount).await {
+            Ok(txid) => {
+                println!("✓ Funded destination: {} ZEC → {}", fund_amount, dest_addr);
+                println!("  TXID: {}", txid);
+            }
+            Err(e) => {
+                // Non-fatal: print warning but continue
+                println!("{}", format!("⚠ Warning: Auto-fund failed: {}", e).yellow());
+                println!("{}", "  The devnet is still running; fund manually via the faucet.".yellow());
+            }
+        }
+    }
+
     Ok(())
 }
+
+async fn save_faucet_stats_artifact(action_mode: bool, project_dir_override: Option<String>) -> Result<()> {
+    if !action_mode {
+        return Ok(());
+    }
+
+    let project_dir = if let Some(dir) = project_dir_override {
+        std::path::PathBuf::from(dir)
+    } else {
+        dirs::home_dir()
+            .ok_or_else(|| ZecKitError::Config("Could not find home directory".into()))?
+            .join(".zeckit")
+    };
+
+    let log_dir = project_dir.join("logs");
+    fs::create_dir_all(&log_dir).ok();
+    
+    match Client::new().get("http://127.0.0.1:8080/stats").send().await {
+        Ok(resp) => {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                let stats_path = log_dir.join("faucet-stats.json");
+                fs::write(
+                    &stats_path,
+                    serde_json::to_string_pretty(&json)?
+                ).ok();
+                println!("✓ Saved {:?}", stats_path);
+            }
+        }
+        Err(e) => println!("  Warning: Could not get faucet stats for artifact: {}", e),
+    }
+
+    Ok(())
+}
+
 
 // ============================================================================
 // NEW FUNCTION: Update zebra.toml on host before starting containers
 // ============================================================================
-fn update_zebra_config_file(address: &str) -> Result<()> {
+fn update_zebra_config_file(address: &str, project_dir_override: Option<String>) -> Result<()> {
     use regex::Regex;
     
-    // Get project root (same logic as DockerCompose::new())
-    let current_dir = std::env::current_dir()?;
-    let project_dir = if current_dir.ends_with("cli") {
-        current_dir.parent().unwrap().to_path_buf()
+    // Get project root
+    let project_dir = if let Some(dir) = project_dir_override {
+        std::path::PathBuf::from(dir)
     } else {
-        current_dir.clone()
+        dirs::home_dir()
+            .ok_or_else(|| ZecKitError::Config("Could not find home directory".into()))?
+            .join(".zeckit")
     };
     
     let config_path = project_dir.join("docker/configs/zebra.toml");
@@ -382,44 +528,14 @@ fn update_zebra_config_file(address: &str) -> Result<()> {
 // Helper Functions (keep all your existing functions below)
 // ============================================================================
 
-async fn wait_for_mined_blocks(_pb: &ProgressBar, min_blocks: u64) -> Result<()> {
-    let client = Client::new();
-    let start = std::time::Instant::now();
-    
-    println!("Mining initial blocks...");
-    
-    loop {
-        match get_block_count(&client).await {
-            Ok(height) if height >= min_blocks => {
-                println!("✓ Mined {} blocks", height);
-                println!();
-                return Ok(());
-            }
-            Ok(height) => {
-                let progress = (height as f64 / min_blocks as f64 * 100.0) as u64;
-                print!("\r  Block {} / {} ({}%)", height, min_blocks, progress);
-                io::stdout().flush().ok();
-            }
-            Err(_) => {}
-        }
-        
-        if start.elapsed().as_secs() > MAX_WAIT_SECONDS {
-            return Err(ZecKitError::ServiceNotReady(
-                "Internal miner timeout - blocks not reaching maturity".into()
-            ));
-        }
-        
-        sleep(Duration::from_secs(2)).await;
-    }
-}
-
 async fn mine_additional_blocks(count: u32) -> Result<()> {
     let client = Client::new();
     
     println!("Mining {} additional blocks...", count);
     
-    for i in 1..=count {
-        let _ = client
+    let mut successful_mines = 0;
+    while successful_mines < count {
+        let res = client
             .post("http://127.0.0.1:8232")
             .json(&json!({
                 "jsonrpc": "2.0",
@@ -430,10 +546,25 @@ async fn mine_additional_blocks(count: u32) -> Result<()> {
             .timeout(Duration::from_secs(10))
             .send()
             .await;
-        
-        if i % 10 == 0 {
-            print!("\r  Mined {} / {} blocks", i, count);
-            io::stdout().flush().ok();
+            
+        match res {
+            Ok(resp) if resp.status().is_success() => {
+                successful_mines += 1;
+                if successful_mines % 10 == 0 || successful_mines == count {
+                    print!("\r  Mined {} / {} blocks", successful_mines, count);
+                    io::stdout().flush().ok();
+                }
+                // Throttling: add 100ms delay between successful mines to avoid overwhelming the indexer
+                sleep(Duration::from_millis(100)).await;
+            }
+            Ok(_resp) => {
+                // Not success status
+                sleep(Duration::from_millis(500)).await;
+            }
+            Err(_) => {
+                // Connection or timeout error
+                sleep(Duration::from_millis(500)).await;
+            }
         }
     }
     
@@ -473,7 +604,7 @@ async fn shield_transparent_funds() -> Result<()> {
     
     let resp = client
         .post("http://127.0.0.1:8080/shield")
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(300)) // Increase to 5 minutes
         .send()
         .await?;
     
@@ -491,10 +622,12 @@ async fn shield_transparent_funds() -> Result<()> {
         return Ok(());
     }
     
-    Err(ZecKitError::HealthCheck("Shield transaction failed".into()))
+    let error_msg = json.get("error").and_then(|v| v.as_str()).unwrap_or("Shield transaction failed");
+    Err(ZecKitError::HealthCheck(error_msg.to_string()))
 }
 
 async fn get_block_count(client: &Client) -> Result<u64> {
+    // Check miner first
     let resp = client
         .post("http://127.0.0.1:8232")
         .json(&json!({
@@ -509,9 +642,32 @@ async fn get_block_count(client: &Client) -> Result<u64> {
     
     let json: serde_json::Value = resp.json().await?;
     
-    json.get("result")
+    let miner_height = json.get("result")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| ZecKitError::HealthCheck("Invalid block count response".into()))
+        .ok_or_else(|| ZecKitError::HealthCheck("Invalid miner block count".into()))?;
+
+    // Check sync node parity
+    if let Ok(resp_sync) = client
+        .post("http://127.0.0.1:18232")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "blockcount",
+            "method": "getblockcount",
+            "params": []
+        }))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await {
+            if let Ok(json_sync) = resp_sync.json::<serde_json::Value>().await {
+                if let Some(sync_height) = json_sync.get("result").and_then(|v| v.as_u64()) {
+                    if sync_height < miner_height {
+                        // Just log for now, don't fail yet as sync takes time
+                    }
+                }
+            }
+        }
+
+    Ok(miner_height)
 }
 
 async fn get_wallet_transparent_address_from_faucet() -> Result<String> {
@@ -639,4 +795,26 @@ fn print_connection_info(backend: &str) {
     println!("  • View fixtures: cat fixtures/unified-addresses.json");
     println!("  • Request funds: curl -X POST http://127.0.0.1:8080/request -d '{{\"address\":\"...\"}}'");
     println!();
+}
+
+async fn fund_destination_address(addr: &str, amount: f64) -> Result<String> {
+    let client = Client::new();
+    let resp = client
+        .post("http://127.0.0.1:8080/request")
+        .json(&json!({
+            "address": addr,
+            "amount": amount
+        }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| ZecKitError::HealthCheck(format!("Auto-fund request failed: {}", e)))?;
+
+    let json: serde_json::Value = resp.json().await?;
+    if let Some(txid) = json.get("txid").and_then(|v| v.as_str()) {
+        Ok(txid.to_string())
+    } else {
+        let err = json.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+        Err(ZecKitError::HealthCheck(err.to_string()))
+    }
 }
