@@ -145,6 +145,29 @@ pub async fn execute(backend: String, fresh: bool, timeout: u64, action_mode: bo
         }
         sleep(Duration::from_secs(2)).await;
     }
+
+    // NEW: Wait for Sync Parity (Soft-fail - 30 second limit)
+    println!("Waiting for Sync Node to catch up with Miner Node...");
+    let start_parity = std::time::Instant::now();
+    loop {
+        pb.tick();
+        match checker.check_zebra_sync_parity().await {
+            Ok(_) => {
+                println!("✓ Sync parity achieved");
+                break;
+            }
+            Err(e) => {
+                // If we've waited 30s, don't block the whole devnet
+                if start_parity.elapsed().as_secs() > 30 {
+                    println!("{}", format!("⚠ Warning: Sync node is lagging ({}). Continuing anyway...", e).yellow());
+                    println!("{}", "  (LWD and Faucet will point to the healthy Miner node)".yellow());
+                    break;
+                }
+            }
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+
     println!("[1/3] Zebra Cluster ready (100%)");
     println!();
     
@@ -263,8 +286,8 @@ pub async fn execute(backend: String, fresh: bool, timeout: u64, action_mode: bo
     // ========================================================================
     println!();
     println!("Waiting for blocks to propagate and indexer to catch up...");
-    sleep(Duration::from_secs(30)).await;
-    sleep(Duration::from_secs(10)).await;
+    // Increased delay from 30s + 10s to a more robust 45s total
+    sleep(Duration::from_secs(45)).await;
     
     // ========================================================================
     // STEP 10: Generate UA fixtures from faucet API

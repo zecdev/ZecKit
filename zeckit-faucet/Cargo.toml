@@ -1,6 +1,6 @@
 [package]
 name = "zeckit-faucet"
-version = "0.3.0"
+version = "1.0.4"
 edition = "2021"
 
 [dependencies]
@@ -53,7 +53,3 @@ subtle = "2.4"
 tempfile = "3.0"
 mockito = "1.0"
 
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1

@@ -55,7 +55,7 @@ enum Commands {
         fund_amount: f64,
 
         /// Custom Docker image prefix (e.g. ghcr.io/user/repo)
-        #[arg(long)]
+        #[arg(long, default_value = "ghcr.io/intellidean/zeckit")]
         image_prefix: Option<String>,
     },
     
@@ -82,13 +82,17 @@ enum Commands {
         /// Run in action mode (generate artifacts)
         #[arg(long)]
         action_mode: bool,
+
+        /// Only run granular health checks (Docker network, Faucet API, Zebra RPC) and exit before transactions
+        #[arg(long)]
+        check: bool,
     },
 
     /// Initialize a GitHub Actions workflow for this project
     #[command(long_about = "Generates a standardized GitHub Actions workflow (.github/workflows/zeckit-e2e.yml) that automatically spins up a 2-node Zebra cluster, configured with your choice of privacy backend and an embedded shielded faucet.")]
     Init {
         /// Light-client backend to use in CI: lwd (lightwalletd) or zaino
-        #[arg(short, long, default_value = "zaino", value_parser = ["zaino", "lwd"])]
+        #[arg(short, long, default_value = "lwd", value_parser = ["zaino", "lwd"])]
         backend: String,
 
         /// Force overwrite of an existing workflow file
@@ -115,8 +119,8 @@ async fn main() {
         Commands::Status => {
             commands::status::execute(cli.project_dir).await
         }
-        Commands::Test { amount, memo, action_mode } => {
-            commands::test::execute(amount, memo, action_mode, cli.project_dir).await
+        Commands::Test { amount, memo, action_mode, check } => {
+            commands::test::execute(amount, memo, action_mode, check, cli.project_dir).await
         }
         Commands::Init { backend, force, output } => {
             commands::init::execute(backend, force, output, cli.project_dir).await
