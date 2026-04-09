@@ -9,7 +9,7 @@ use tower_http::cors::CorsLayer;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use tokio::time::{sleep, Duration};
-use tonic::transport::Channel;
+
 use zcash_protocol::value::Zatoshis;
 
 mod config;
@@ -28,59 +28,56 @@ pub struct AppState {
     pub start_time: chrono::DateTime<chrono::Utc>,
 }
 
-/// Health check for Zaino - uses lightweight gRPC ping instead of full sync
+/// Health check for Zaino - polls TCP connectivity to avoid tonic/axum version conflicts
 async fn wait_for_zaino(uri: &str, max_attempts: u32) -> anyhow::Result<u64> {
-    use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
-    use zcash_client_backend::proto::service::ChainSpec;
-    
+    use tokio::net::TcpStream;
+
+    // Parse host:port from the URI (e.g. "http://zaino:9067" → "zaino:9067")
+    let addr = uri
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string();
+
     info!(" Waiting for Zaino at {} to be ready...", uri);
-    
+
     for attempt in 1..=max_attempts {
-        let ping_result = tokio::time::timeout(
+        let addr_clone = addr.clone();
+        let connect_result = tokio::time::timeout(
             Duration::from_secs(5),
-            async {
-                let channel = Channel::from_shared(uri.to_string())?
-                    .connect_timeout(Duration::from_secs(3))
-                    .connect()
-                    .await?;
-                
-                let mut client = CompactTxStreamerClient::new(channel);
-                let response = client.get_latest_block(ChainSpec {}).await?;
-                let block = response.into_inner();
-                
-                Ok::<u64, anyhow::Error>(block.height)
-            }
-        ).await;
-        
-        match ping_result {
-            Ok(Ok(height)) => {
-                info!(" Zaino ready at block height {} (took {}s)", height, attempt * 5);
-                return Ok(height);
+            TcpStream::connect(&addr_clone),
+        )
+        .await;
+
+        match connect_result {
+            Ok(Ok(_stream)) => {
+                info!(" Zaino is reachable (took {}s)", attempt * 5);
+                // Return placeholder height; real chain height is obtained during wallet sync
+                return Ok(0);
             }
             Ok(Err(e)) => {
-                if attempt % 6 == 0 {  // Log every 30 seconds
-                    info!(" Still waiting for Zaino... ({}s elapsed)", attempt * 5);
-                    tracing::debug!("Zaino error: {}", e);
+                if attempt % 6 == 0 {
+                    info!(" Still waiting for Zaino... ({}s elapsed): {}", attempt * 5, e);
                 } else {
                     tracing::debug!("Zaino not ready (attempt {}): {}", attempt, e);
                 }
             }
             Err(_) => {
                 if attempt % 6 == 0 {
-                    info!(" Still waiting for Zaino... ({}s elapsed) - connection timeout", attempt * 5);
+                    info!(" Still waiting for Zaino... ({}s elapsed) - timeout", attempt * 5);
                 } else {
                     tracing::debug!("Zaino connection timeout (attempt {})", attempt);
                 }
             }
         }
-        
+
         if attempt < max_attempts {
             sleep(Duration::from_secs(5)).await;
         }
     }
-    
+
     Err(anyhow::anyhow!("Zaino not ready after {} seconds", max_attempts * 5))
 }
+
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -90,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "zeckit_faucet=debug,tower_http=debug".into()),
+                .unwrap_or_else(|_| "zeckit_faucet=debug,zingolib=debug,zingo_sync=debug,tower_http=debug".into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
@@ -112,6 +109,9 @@ async fn main() -> anyhow::Result<()> {
     // ═══════════════════════════════════════════════════════════
     let chain_height = wait_for_zaino(&config.lightwalletd_uri, 60).await?;
     info!("🔗 Connected to Zaino at block {}", chain_height);
+    // Extra grace period: give Zaino a moment to fully index the chain before we sync
+    info!("⏳ Allowing Zaino indexer to stabilize (10s)...");
+    sleep(Duration::from_secs(10)).await;
 
     // ═══════════════════════════════════════════════════════════
     // STEP 4: Initialize Wallet
@@ -130,29 +130,80 @@ async fn main() -> anyhow::Result<()> {
     info!("  Address: {}", address);
 
     // ═══════════════════════════════════════════════════════════
-    // STEP 5: Initial Sync 
+    // STEP 5: Initial Sync (Retrying with reinit on connection errors)
     // ═══════════════════════════════════════════════════════════
     info!("🔄 Performing initial wallet sync...");
     
-    {
-        let mut wallet_guard = wallet.write().await;
+    let mut sync_attempts = 0u32;
+    let max_sync_attempts = 8;
+    
+    loop {
+        sync_attempts += 1;
+        info!("  [Attempt #{}/{}] Syncing wallet...", sync_attempts, max_sync_attempts);
         
-        match tokio::time::timeout(
-            Duration::from_secs(120),
-            wallet_guard.sync()  // ← CHANGED from sync() to sync_and_await()
-        ).await {
-            Ok(Ok(result)) => {
-                info!(" Initial sync completed successfully");
-                tracing::debug!("Sync result: {:?}", result);
+        let sync_result = {
+            let mut wallet_guard = wallet.write().await;
+            tokio::time::timeout(
+                Duration::from_secs(300),
+                wallet_guard.sync()
+            ).await
+        };
+        
+        match sync_result {
+            Ok(Ok(_)) => {
+                info!(" ✓ Initial sync completed successfully");
+                break;
             }
             Ok(Err(e)) => {
-                tracing::warn!("⚠ Initial sync failed: {} (continuing anyway)", e);
+                let err_str = e.to_string();
+                let is_connection_err = err_str.contains("HTTP Request Error")
+                    || err_str.contains("connection refused")
+                    || err_str.contains("transport error")
+                    || err_str.contains("sync mode error"); // stuck lock
+                
+                if is_connection_err && sync_attempts < max_sync_attempts {
+                    tracing::warn!("  ⚠ Sync #{} failed (connection/lock error): {} — reinitializing wallet client...", sync_attempts, e);
+                    // CRITICAL FIX: Reinitialize WalletManager to clear Zingolib's stuck sync flag
+                    sleep(Duration::from_secs(15)).await;
+                    match WalletManager::new(config.zingo_data_dir.clone(), config.lightwalletd_uri.clone()).await {
+                        Ok(new_wallet) => {
+                            let mut w = wallet.write().await;
+                            *w = new_wallet;
+                            drop(w);
+                        }
+                        Err(reinit_err) => {
+                            tracing::warn!("  Failed to reinitialize wallet: {} (will retry sync anyway)", reinit_err);
+                        }
+                    }
+                } else if sync_attempts >= max_sync_attempts {
+                    tracing::error!(" ❌ Sync failed after {} attempts: {} (continuing with 0 balance)", sync_attempts, e);
+                    break;
+                } else {
+                    tracing::error!(" ❌ Initial sync failed (non-connection error): {} (continuing anyway)", e);
+                    break;
+                }
             }
             Err(_) => {
-                tracing::warn!("⏱ Initial sync timed out (continuing anyway)");
+                tracing::warn!("  ⏱ Sync #{} timed out locally (reinitializing wallet client...)", sync_attempts);
+                if sync_attempts < max_sync_attempts {
+                    sleep(Duration::from_secs(10)).await;
+                    match WalletManager::new(config.zingo_data_dir.clone(), config.lightwalletd_uri.clone()).await {
+                        Ok(new_wallet) => {
+                            let mut w = wallet.write().await;
+                            *w = new_wallet;
+                            drop(w);
+                        }
+                        Err(reinit_err) => {
+                            tracing::warn!("  Failed to reinitialize wallet: {} (will retry sync anyway)", reinit_err);
+                        }
+                    }
+                } else {
+                    tracing::error!(" ❌ Sync timed out after {} attempts (continuing with 0 balance)", sync_attempts);
+                    break;
+                }
             }
         }
-    } // Release write lock
+    }
 
     // Check balance after sync
     match wallet.read().await.get_balance().await {
@@ -190,9 +241,9 @@ async fn main() -> anyhow::Result<()> {
         // Wait before starting to avoid collision with initial sync
         sleep(Duration::from_secs(10)).await;
         
-        info!("🔄 Starting background wallet sync (every 60 seconds)");
+        info!("🔄 Starting background wallet sync (every 120 seconds)");
         
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        let mut interval = tokio::time::interval(Duration::from_secs(120));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         
         let mut sync_count = 0u64;
@@ -205,7 +256,7 @@ async fn main() -> anyhow::Result<()> {
             
             // Try to acquire write lock with reasonable timeout
             let lock_result = tokio::time::timeout(
-                Duration::from_secs(2),  // ← CHANGED from 100ms to 2s
+                Duration::from_secs(5),  // ← Increased from 2s to 5s
                 sync_wallet.write()
             ).await;
             
@@ -267,7 +318,7 @@ async fn main() -> anyhow::Result<()> {
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 8080));
     info!("🌐 Server ready on {}", addr);
-    info!("📡 Background sync: Active (60s interval)");
+    info!("📡 Background sync: Active (120s interval)");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
