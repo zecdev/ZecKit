@@ -2,13 +2,19 @@
 
 > A toolkit for Zcash Regtest development
 
+[![E2E Tests](https://github.com/Zecdev/ZecKit/actions/workflows/e2e-test.yml/badge.svg)](https://github.com/Zecdev/ZecKit/actions/workflows/e2e-test.yml)
+[![Smoke Test](https://github.com/Zecdev/ZecKit/actions/workflows/smoke-test.yml/badge.svg)](https://github.com/Zecdev/ZecKit/actions/workflows/smoke-test.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+
 ---
 
 ## Project Status
 
-**Current Milestone:** M2 Complete - Shielded Transactions
+**Current Milestone:** M5 Complete — Multi-Wallet Testing Arrays ✅ | M6 In Progress — 90-Day Maintenance ⏳
 
-### What Works Now
+- **Network Support:** Full compatibility with **NU6** and **NU6.1** Zcash network upgrades.
+- **Wallet Engine:** Upgraded to **Zingolib v3.0.0**.
+- **Devnet Features:** 2-node Zebra cluster via GitHub Action or local CLI.
 
 **M1 - Foundation**
 
@@ -20,24 +26,71 @@
 **M2 - Shielded Transactions**
 
 - zeckit CLI tool with automated setup
-- on-chain shielded transactions via ZingoLib
+- On-chain shielded transactions via ZingoLib
 - Faucet API with actual blockchain broadcasting
 - Backend toggle (lightwalletd or Zaino)
 - Automated mining with coinbase maturity
 - Unified Address (ZIP-316) support
 - Shield transparent funds to Orchard
 - Shielded send (Orchard to Orchard)
-- Comprehensive test suite (6 tests)
 
-**M3 - GitHub Action (Next)**
+**M3 - GitHub Action** ✅
 
-- Reusable GitHub Action for CI
-- Pre-mined blockchain snapshots
-- Advanced shielded workflows
+- Reusable GitHub Action for CI (E2E Tests + Smoke Tests)
+- Two-node Zebra Regtest cluster (miner + sync)
+- Full E2E golden flow: fund → shield → shielded send verified on-chain
+- 8-test smoke suite passing in CI
+- Artifact upload on failure for easy triage
+- Continuous block mining (1 block / 15s) during tests
 
+**M4 - Docs & Quickstarts**
+
+- "2-minute local start" guide
+- "5-line CI setup" snippet for other repos
+- Compatibility matrix (Zebra / Zaino versions)
+- Demo video
+
+**M5 - Multi-Wallet Testing Arrays & Custom Chain Configuration** ✅
+
+- Refactored Faucet WalletManager to support spawning and managing multiple dynamic wallets
+- Deterministic seed derivation from wallet ID string using SHA256 and custom salt
+- Dynamic wallet endpoints under `/wallets` (create, list, address, stats, sync, shield, send)
+- Multi-wallet E2E testing array (Test 7: alice -> bob shielded send flow)
+- Background sync loop to iterate all dynamic wallets
+- Custom Chain Params Bootstrapping: Expose `--block-interval` and `--activation-heights` CLI arguments to customize Zebra mining speed and upgrade heights dynamically
+- Data Volume Snapshot & Cloning: Added `zeckit snapshot` commands to save, restore, list, and delete blockchain state database snapshots across portable Docker tarballs
+
+**M6 - 90-Day Maintenance** ⏳
+
+**User Stories:**
+- As an adopter, I want timely version bumps so my CI stays green as Zebra/backends update.
+- As a contributor, I want responsive triage so issues get unblocked.
+
+**Deliverables:**
+- 90-day maintenance: version pin updates (Zebra/backends), small fixes, monthly status notes.
+
+**Acceptance Criteria:**
+- Matrix CI remains green on current Zebra/backends; at least two monthly status notes posted; in-scope bugs are triaged with fixes or documented workarounds.
 ---
 
 ## Quick Start
+
+### Option A: Rapid CI Integration (Zero Install)
+The fastest way to use ZecKit if you just want to verify your own application's Zcash privacy logic in GitHub Actions.
+
+1.  **Initialize**: Run the following in your CLI (no install needed if you have Rust):
+    ```bash
+    cargo run --package zeckit -- init --backend zaino
+    ```
+2.  **Commit**: Push the generated `.github/workflows/zeckit-e2e.yml` to your repo.
+3.  **Done**: GitHub will now spin up a full Zcash devnet on every PR and verify your logic.
+
+For a detailed step-by-step tutorial, see the **[Setup Guide](USAGE.md)**.
+
+---
+
+### Option B: Local Standalone Development
+Use this if you want to develop and debug your application manually on your laptop.
 
 ### Prerequisites
 
@@ -45,6 +98,25 @@
 - **Docker:** Engine 24.x + Compose v2
 - **Rust:** 1.70+ (for building CLI)
 - **Resources:** 2 CPU cores, 4GB RAM, 5GB disk
+- **GitHub Actions Runner:** A `self-hosted` runner is required for executing the ZecKit `smoke-test` CI pipeline (more details below).
+
+## Architecture: How ZecKit Works
+Many developers assume ZecKit is strictly a GitHub Action. **It is not.**
+ZecKit is deeply composed of three layers:
+1. **The Regtest Cluster:** A completely containerized Docker Compose environment running an isolated Zcash blockchain (Zebra), an indexing backend (Zaino or lightwalletd), and a custom Faucet for funding.
+2. **The Rust CLI:** The `zeckit up` and `zeckit test` commands orchestrate the heavy lifting: pinging health checks, dynamically driving the background miner, extracting state, and executing golden-flow tests.
+3. **The GitHub Action:** A thin wrapper (`action.yml`) that simply downloads the CLI and runs it inside your CI pipeline to seamlessly verify your own downstream applications against a disposable Regtest node.
+
+**You can run ZecKit identically on your local laptop as it runs in the cloud.** Check out the [integrated application](https://github.com/intelliDean/zeckit-sample-test/tree/main/example-app) in the sample repository for a tutorial on how a standard Node.js Web3 application interacts with the local Regtest devnet.
+
+### Action Runner Setup
+
+For the repository's native CI workflows (like the Zebra Smoke Test) to execute successfully without timing out, a [self-hosted GitHub Action Runner](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners) MUST be configured and actively running on a machine that meets the prerequisites above.
+
+1. Navigate to your repository settings on GitHub (`Settings > Actions > Runners`).
+2. Click **New self-hosted runner**.
+3. Follow the provided instructions to download, configure, and execute the `./run.sh` daemon on your local workstation or VPS.
+4. Ensure the runner is tagged as `self-hosted`.
 
 ### Installation
 
@@ -70,6 +142,15 @@ cd ..
 # Run test suite
 ./cli/target/release/zeckit test
 ```
+
+### How to Start Local Devnet (Quick Reference)
+
+For detailed instructions and service health checks, see the [Startup Guide](startup_guide.md).
+
+1.  **Build the CLI**: `cd cli && cargo build --release && cd ..`
+2.  **Launch the Network**: `./cli/target/release/zeckit up --backend zaino`
+3.  **Check Health**: `curl http://localhost:8080/stats`
+4.  **Stop**: `./cli/target/release/zeckit down`
 
 ### Verify It's Working
 
@@ -130,6 +211,19 @@ Subsequent startups: About 30 seconds (uses existing data)
 ./cli/target/release/zeckit down
 ```
 
+### Auto-Initialize CI Workflow
+Generate a professional GitHub Actions E2E suite for your own repository in one command.
+
+This command will automatically detect your project structure and drop a complete `.github/workflows/zeckit-e2e.yml` file into your repository. This file is pre-configured to spin up a Zeckit Regtest node and run your project's tests against it!
+
+```bash
+# Default (Zaino backend)
+./cli/target/release/zeckit init
+
+# Custom backend and output path
+./cli/target/release/zeckit init --backend lwd --output .github/workflows/custom-test.yml
+```
+
 ### Run Test Suite
 
 ```bash
@@ -143,17 +237,21 @@ Output:
   ZecKit - Running Smoke Tests
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  [1/6] Zebra RPC connectivity... PASS
-  [2/6] Faucet health check... PASS
-  [3/6] Faucet address retrieval... PASS
-  [4/6] Wallet sync capability... PASS
-  [5/6] Wallet balance and shield... PASS
-  [6/6] Shielded send (E2E)... PASS
+  [0/8] Cluster synchronization... WARN (non-fatal) Sync node lagging: Miner=217 Sync=0
+  [1/8] Zebra RPC connectivity (Miner)... PASS
+  [2/8] Faucet health check... PASS
+  [3/8] Faucet address retrieval... PASS
+  [4/8] Wallet sync capability... PASS
+  [5/8] Wallet balance and shield... PASS
+  [6/8] Shielded send (E2E)... PASS
+  [7/8] Multi-wallet array (alice -> bob)... PASS
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  Tests passed: 6
+  Tests passed: 8
   Tests failed: 0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+✓ All smoke tests PASSED!
 ```
 
 ### Switch Backends
@@ -188,18 +286,18 @@ docker volume rm zeckit_zebra-data zeckit_zaino-data zeckit_faucet-data
 
 ### Automated Tests
 
-The `zeckit test` command runs 6 comprehensive tests:
+The `zeckit test` command runs 8 tests:
 
-| Test                 | What It Validates                         |
-| -------------------- | ----------------------------------------- |
-| 1. Zebra RPC         | Zebra node is running and RPC responds    |
-| 2. Faucet Health     | Faucet service is healthy                 |
-| 3. Address Retrieval | Can get unified and transparent addresses |
-| 4. Wallet Sync       | Wallet can sync with blockchain           |
-| 5. Shield Funds      | Can shield transparent to Orchard         |
-| 6. Shielded Send     | E2E golden flow: Orchard to Orchard       |
-
-Tests 5 and 6 prove shielded transactions work.
+| Test | What It Validates |
+| ---- | ----------------- |
+| 0. Cluster Sync | Sync node height vs miner (warn-only) |
+| 1. Zebra RPC | Miner node RPC is live |
+| 2. Faucet Health | Faucet service is healthy |
+| 3. Address Retrieval | Can get unified + transparent addresses |
+| 4. Wallet Sync | Wallet can sync with blockchain |
+| 5. Shield Funds | Transparent → Orchard shielding works |
+| 6. Shielded Send | E2E golden flow: Orchard → Orchard |
+| 7. Multi-wallet Array | E2E flow between two dynamic wallets (alice → bob) |
 
 ### Manual Testing
 
@@ -367,6 +465,157 @@ Response:
 }
 ```
 
+#### POST /wallets
+
+Spawns a new dynamic wallet with `wallet_id`
+
+```bash
+curl -X POST http://localhost:8080/wallets \
+  -H "Content-Type: application/json" \
+  -d '{
+    "wallet_id": "alice"
+  }'
+```
+
+Response:
+
+```json
+{
+  "wallet_id": "alice",
+  "status": "created"
+}
+```
+
+#### GET /wallets
+
+Lists all currently loaded wallets
+
+```bash
+curl http://localhost:8080/wallets
+```
+
+Response:
+
+```json
+{
+  "wallets": [
+    "default",
+    "alice",
+    "bob"
+  ]
+}
+```
+
+#### GET /wallets/:id/address
+
+Get addresses for a specific dynamic wallet
+
+```bash
+curl http://localhost:8080/wallets/alice/address
+```
+
+Response:
+
+```json
+{
+  "wallet_id": "alice",
+  "unified_address": "uregtest1...",
+  "transparent_address": "tmBs..."
+}
+```
+
+#### GET /wallets/:id/stats
+
+Get balance and stats for a specific dynamic wallet
+
+```bash
+curl http://localhost:8080/wallets/alice/stats
+```
+
+Response:
+
+```json
+{
+  "wallet_id": "alice",
+  "current_balance": 0.1,
+  "orchard_balance": 0.0,
+  "transparent_balance": 0.1,
+  "total_requests": 0,
+  "total_sent": 0.0
+}
+```
+
+#### POST /wallets/:id/sync
+
+Sync a specific dynamic wallet with blockchain
+
+```bash
+curl -X POST http://localhost:8080/wallets/alice/sync
+```
+
+Response:
+
+```json
+{
+  "wallet_id": "alice",
+  "status": "synced",
+  "message": "Wallet alice synced with blockchain"
+}
+```
+
+#### POST /wallets/:id/shield
+
+Shield transparent funds to Orchard pool for a specific dynamic wallet
+
+```bash
+curl -X POST http://localhost:8080/wallets/alice/shield
+```
+
+Response:
+
+```json
+{
+  "wallet_id": "alice",
+  "status": "shielded",
+  "txid": "...",
+  "transparent_amount": 0.1,
+  "shielded_amount": 0.0999,
+  "fee": 0.0001,
+  "message": "Shielded 0.0999 ZEC from transparent to orchard (fee: 0.0001 ZEC)"
+}
+```
+
+#### POST /wallets/:id/send
+
+Send shielded transaction from a specific dynamic wallet
+
+```bash
+curl -X POST http://localhost:8080/wallets/alice/send \
+  -H "Content-Type: application/json" \
+  -d '{
+    "address": "uregtest1...",
+    "amount": 0.04,
+    "memo": "from alice"
+  }'
+```
+
+Response:
+
+```json
+{
+  "wallet_id": "alice",
+  "status": "sent",
+  "txid": "...",
+  "to_address": "uregtest1...",
+  "amount": 0.04,
+  "memo": "from alice",
+  "new_balance": 0.0598,
+  "orchard_balance": 0.0598,
+  "timestamp": "2026-05-26T13:48:00Z",
+  "message": "Sent 0.04 ZEC from Orchard pool"
+}
+```
+
 ---
 
 ## Architecture
@@ -480,11 +729,11 @@ Zcash ecosystem needs a standard way to:
 - Backend toggle
 - Comprehensive tests
 
-**M3 - GitHub Action** (Next)
+**M3 - GitHub Action** ✅ (Complete)
 
-- Reusable CI action
-- Pre-mined snapshots
-- Advanced workflows
+- Reusable CI action running on every push
+- E2E golden flow verified in CI
+- Full 7-test smoke suite
 
 ---
 
@@ -521,7 +770,7 @@ Contributions welcome. Please:
 1. Fork and create feature branch
 2. Test locally with both backends
 3. Run: `./cli/target/release/zeckit test`
-4. Ensure all 6 tests pass
+4. Ensure all 7 tests pass (test 0 is warn-only)
 5. Open PR with clear description
 
 ---
@@ -553,5 +802,7 @@ Dual-licensed under MIT OR Apache-2.0
 
 ---
 
-**Last Updated:** February 5, 2026  
-**Status:** M2 Complete - Shielded Transactions
+**Last Updated:** May 26, 2026
+**Status:** **M5 Multi-Wallet Testing Arrays Complete** — CI passing (8/8 tests) ✅
+- **Protocol:** Upgraded to Zingolib v3.0.0 for official NU6 support.
+- **Performance:** Optimized image pulling (2-4 min CI setup).
